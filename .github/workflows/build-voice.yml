@@ -1,0 +1,115 @@
+name: Build Uncertain Voice
+
+on:
+  push:
+    branches: [ "main", "master" ]
+    paths:
+      - 'UncertainVoice-v1/**'
+      - '.github/workflows/build-voice.yml'
+  workflow_dispatch:
+
+env:
+  PLUGIN_DIR: UncertainVoice-v1
+  # Mets un nom secret non devinable, puis abonne-toi au meme nom dans l'app ntfy.
+  # Laisse tel quel si tu ne veux pas de notification.
+  NTFY_TOPIC: uncertain-builds-METS-UN-NOM-SECRET
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Recuperation du code
+        uses: actions/checkout@v4
+
+      # Garde JUCE en cache : les compilations suivantes sont bien plus rapides
+      - name: Cache JUCE
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PLUGIN_DIR }}/build/_deps
+          key: juce-${{ runner.os }}-${{ hashFiles(format('{0}/CMakeLists.txt', env.PLUGIN_DIR)) }}
+
+      # -A x64 explicite, PAS de -G code en dur (casse sur les runners a jour)
+      - name: Configuration CMake
+        working-directory: ${{ env.PLUGIN_DIR }}
+        run: cmake -B build -A x64 -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compilation Release
+        working-directory: ${{ env.PLUGIN_DIR }}
+        run: cmake --build build --config Release --parallel
+
+      - name: Installation d'Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Creation de l'installeur .exe
+        working-directory: ${{ env.PLUGIN_DIR }}
+        shell: pwsh
+        run: |
+          $vst3 = Get-ChildItem -Path build -Recurse -Directory -Filter "*.vst3" |
+                  Select-Object -First 1
+          if (-not $vst3) { throw "Aucun .vst3 produit dans build/" }
+          Write-Host "VST3 trouve : $($vst3.FullName)"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc `
+            "/DAppVersion=1.0.0" `
+            "/DSrcDir=$($vst3.FullName)" `
+            "/DOutName=UncertainVoice-Setup" `
+            "/DOutDir=dist" `
+            installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup a echoue" }
+
+      # Les logs partent MEME si la compilation echoue, pour pouvoir diagnostiquer
+      - name: Envoi des logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BUILD-LOGS
+          path: |
+            ${{ env.PLUGIN_DIR }}/build/**/*.log
+            ${{ env.PLUGIN_DIR }}/build/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
+
+      - name: Publication de l'installeur
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: voice-${{ github.run_number }}
+          name: "Uncertain Voice - build ${{ github.run_number }}"
+          body: |
+            Installeur Windows 64 bits.
+            Telecharge UncertainVoice-Setup.exe, lance-le, accepte
+            l'autorisation Windows, puis relance un scan des plugins
+            dans Mixcraft ou FL Studio.
+          files: ${{ env.PLUGIN_DIR }}/dist/*.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  notify:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notification telephone (optionnel)
+        run: |
+          if [ "${{ env.NTFY_TOPIC }}" = "uncertain-builds-METS-UN-NOM-SECRET" ]; then
+            echo "NTFY_TOPIC non personnalise -> notification ignoree."
+            exit 0
+          fi
+          if [ "${{ needs.build.result }}" = "success" ]; then
+            T="Uncertain Voice - build ${{ github.run_number }} pret"
+            B="Installeur publie. Tape pour telecharger."
+            L="${{ github.server_url }}/${{ github.repository }}/releases/latest"
+            P="default"
+          else
+            T="Uncertain Voice - build ${{ github.run_number }} ECHOUE"
+            B="Compilation cassee. Tape pour voir les logs."
+            L="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            P="high"
+          fi
+          curl -s -H "Title: $T" -H "Click: $L" -H "Priority: $P" \
+               -d "$B" "https://ntfy.sh/${{ env.NTFY_TOPIC }}"
